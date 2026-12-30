@@ -23,13 +23,14 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 #[derive(Clone)]
 pub struct Actor {
     sender: mpsc::Sender<Command>,
     admissions: Arc<Semaphore>,
     is_mainnet: bool,
+    book_updates: watch::Sender<u64>,
 }
 
 /// A held slot in the request limit, released when the reply is dropped.
@@ -99,6 +100,7 @@ impl Actor {
         let (sender, receiver) = mpsc::channel::<Command>(max_inflight);
         let admissions = Arc::new(Semaphore::new(max_inflight));
         let is_mainnet = server.is_mainnet;
+        let book_updates = server.book_updates.clone();
         let worker = thread::Builder::new()
             .name("spot-state".into())
             .spawn(move || server.run(receiver))?;
@@ -107,6 +109,7 @@ impl Actor {
                 sender,
                 admissions,
                 is_mainnet,
+                book_updates,
             },
             worker,
         ))
@@ -114,15 +117,39 @@ impl Actor {
 
     #[cfg(test)]
     pub fn new(sender: mpsc::Sender<Command>, max_inflight: usize, is_mainnet: bool) -> Self {
+        let (book_updates, _) = watch::channel(0_u64);
         Self {
             sender,
             admissions: Arc::new(Semaphore::new(max_inflight)),
             is_mainnet,
+            book_updates,
         }
     }
 
     pub fn is_mainnet(&self) -> bool {
         self.is_mainnet
+    }
+
+    pub fn subscribe_book_updates(&self) -> watch::Receiver<u64> {
+        self.book_updates.subscribe()
+    }
+
+    pub async fn info_bytes(&self, query: Info) -> Result<Bytes, String> {
+        let admission = self.admit().map_err(|failure| {
+            format!("admission rejected: {}", failure.into_response().status())
+        })?;
+        let receiver = self
+            .submit(admission, Request::Info(query))
+            .map_err(|failure| format!("submit rejected: {}", failure.into_response().status()))?;
+        let reply = receiver
+            .await
+            .map_err(|_| "Simulator actor unavailable".to_owned())?;
+        match reply.result {
+            Ok((body, _)) => Ok(body),
+            Err(Failure::Text(_, msg) | Failure::JsonText(_, msg) | Failure::Exchange(msg)) => {
+                Err(msg.into_owned())
+            }
+        }
     }
 
     pub fn admit(&self) -> Result<Admission, Failure> {
@@ -214,6 +241,7 @@ pub struct Server {
     clock: Option<u64>,
     /// Injected faults with their message, consumed one per exchange request.
     faults: VecDeque<(Fault, String)>,
+    book_updates: watch::Sender<u64>,
 }
 
 /// The part of an injected fault that outlives the state thread's reply.
@@ -225,16 +253,26 @@ pub struct Fault {
 
 impl Server {
     pub fn new(engine: Engine, is_mainnet: bool, clock: Option<u64>) -> Self {
+        let (book_updates, _) = watch::channel(0_u64);
         Self {
             engine,
             is_mainnet,
             clock,
             faults: VecDeque::new(),
+            book_updates,
         }
     }
 
     pub fn run(mut self, mut receiver: mpsc::Receiver<Command>) {
         while let Some(command) = receiver.blocking_recv() {
+            let mutates_book = matches!(
+                command.request,
+                Request::Exchange { .. }
+                    | Request::Control {
+                        control: Control::Book(_) | Control::Reset | Control::Time(_),
+                        ..
+                    }
+            );
             let result = match command.request {
                 Request::Info(query) => self.info(&query).map(|body| (body, None)),
                 Request::Explorer(query) => self.explorer(&query).map(|body| (body, None)),
@@ -249,6 +287,10 @@ impl Server {
                 Request::Evm(call) => serialize(&evm::answer(&call, self.engine.evm_base_fee()))
                     .map(|body| (body, None)),
             };
+            if mutates_book && result.is_ok() {
+                self.book_updates
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
+            }
             // Enqueued work commits even if its caller no longer wants the reply.
             let _ = command.reply.send(Reply {
                 result,

@@ -5,6 +5,7 @@ use crate::{
     actor::{Actor, Admission, Request, exchange_error, json_response, text},
     crypto, evm,
     wire::{Control, Envelope, EvmCall, ExplorerQuery, InfoRequest, Object},
+    ws,
 };
 use axum::{
     Router,
@@ -12,7 +13,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, header},
     response::Response,
-    routing::post,
+    routing::{get, post},
 };
 use serde::{
     Deserialize,
@@ -25,6 +26,7 @@ pub fn router(actor: Actor) -> Router {
         .route("/exchange", post(exchange))
         .route("/evm", post(evm))
         .route("/explorer", post(explorer))
+        .route("/ws", get(ws::ws))
         .route("/_test/{control}", post(control))
         .with_state(actor)
 }

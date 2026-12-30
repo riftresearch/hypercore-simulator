@@ -24,6 +24,7 @@ pub mod evm;
 pub mod fees;
 pub mod http;
 pub mod wire;
+pub mod ws;
 
 #[cfg(test)]
 mod actor_tests;
